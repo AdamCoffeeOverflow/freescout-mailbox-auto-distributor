@@ -24,6 +24,8 @@
 
     $override_default_assignee = (int)old('mad_override_default_assignee', $mad['override_default_assignee'] ?? 1);
 
+    $assign_moved_unassigned = (int)old('mad_assign_moved_unassigned', $mad['assign_moved_unassigned'] ?? 0);
+
     $audit_enabled = (int)old('mad_audit_enabled', $mad['audit_enabled'] ?? 0);
 
     $mailbox_users = $mailbox->users()->orderBy('first_name')->orderBy('last_name')->get();
@@ -32,7 +34,7 @@
 <div class="form-group">
     <div class="col-sm-6 col-sm-offset-2">
         <h3 class="margin-top-0 margin-bottom-5">{{ __('Mailbox Auto-Distributor') }}</h3>
-        <p class="block-help margin-top-0 margin-bottom-0">{{ __('Automatically assigns new customer conversations in this mailbox to a selected agent pool.') }}</p>
+        <p class="block-help margin-top-0 margin-bottom-0">{{ __('Automatically assigns new customer conversations in this mailbox to a selected assignee pool.') }}</p>
     </div>
 </div>
 
@@ -57,24 +59,31 @@
         <option value="round_robin" @if($mode === 'round_robin') selected="selected" @endif>{{ __('Round-robin (rotate)') }}</option>
         <option value="least_open" @if($mode === 'least_open') selected="selected" @endif>{{ __('Least open (even by workload)') }}</option>
     </select>
-    <p class="block-help margin-bottom-0">{{ __('Least open counts Active + Pending conversations assigned to each agent in this mailbox.') }}</p>
+    <p class="block-help margin-bottom-0">{{ __('Least open counts Active + Pending conversations assigned to each selected assignee in this mailbox.') }}</p>
     </div>
 </div>
 
 <div class="form-group">
-    <label class="col-sm-2 control-label">{{ __('Eligible agents') }}</label>
+    <label class="col-sm-2 control-label">{{ __('Eligible assignees') }}</label>
     <div class="col-sm-6 control-padded">
         <div id="mad_users_block">
-        <p class="block-help margin-top-0">{{ __('Select the agents who should receive new conversations for this mailbox.') }}</p>
+        <p class="block-help margin-top-0">{{ __('Select the agents or Teams that should receive new conversations for this mailbox. Leave empty to keep matching tickets unassigned unless a fallback assignee is configured.') }}</p>
         <fieldset>
+            <input type="hidden" name="mad_users[]" value="">
             <div class="row">
                 @foreach($mailbox_users as $u)
-                    @php $uid = (int)$u->id; @endphp
+                    @php
+                        $uid = (int)$u->id;
+                        $is_robot = defined('App\User::TYPE_ROBOT') && (int)$u->type === \App\User::TYPE_ROBOT;
+                    @endphp
                     <div class="col-sm-6" style="padding-left:0;">
                         <div class="checkbox" style="margin-top:0;">
                             <label for="mad-user-{{ $uid }}" style="font-weight: normal;">
                                 <input id="mad-user-{{ $uid }}" type="checkbox" name="mad_users[]" value="{{ $uid }}" @if(in_array($uid, $selected_users)) checked="checked" @endif>
-                                {{ $u->getFullName() }} <span class="text-muted">({{ $u->email }})</span>
+                                {{ $u->getFullName() }}
+                                @if($is_robot)
+                                    <span class="label label-info">{{ __('Team') }}</span>
+                                @endif
                             </label>
                         </div>
                     </div>
@@ -103,7 +112,20 @@
                 <span>{{ __('Override mailbox default assignee when module is enabled') }}</span>
             </label>
         </div>
-        <p class="block-help margin-bottom-0">{{ __('This does not override manual assignments made by agents. For Workflows, use Workflows-first (defer) below.') }}</p>
+        <p class="block-help margin-bottom-0">{{ __('This does not override manual assignments made by agents. For Workflows or Teams, use Workflows-first (defer) below if another automation should assign first.') }}</p>
+    </div>
+</div>
+
+<div class="form-group">
+    <label class="col-sm-2 control-label">{{ __('Moved tickets') }}</label>
+    <div class="col-sm-6">
+        <div class="controls">
+            <label class="checkbox inline plain" style="padding-left:0;">
+                <input type="checkbox" name="mad_assign_moved_unassigned" value="1" @if($assign_moved_unassigned) checked="checked" @endif>
+                <span>{{ __('Auto-distribute moved tickets when they land unassigned') }}</span>
+            </label>
+        </div>
+        <p class="block-help margin-bottom-0">{{ __('When FreeScout moves a ticket into this mailbox and it becomes unassigned, apply the destination mailbox distribution rules.') }}</p>
     </div>
 </div>
 
@@ -154,7 +176,7 @@
 <div class="form-group">
     <div class="col-sm-6 col-sm-offset-2">
         <h4 class="margin-top-10 margin-bottom-5">{{ __('Smarter routing') }}</h4>
-        <p class="block-help margin-top-0 margin-bottom-0">{{ __('Sticky assignment keeps continuity by assigning follow-up tickets from the same customer with the same subject to the same agent.') }}</p>
+        <p class="block-help margin-top-0 margin-bottom-0">{{ __('Sticky assignment keeps continuity by assigning follow-up tickets from the same customer with the same subject to the same assignee.') }}</p>
     </div>
 </div>
 
@@ -195,11 +217,14 @@
     <select class="form-control input-sized" name="mad_fallback_user_id">
         <option value="0">{{ __('Leave unassigned') }}</option>
         @foreach($mailbox_users as $u)
-            @php $uid = (int)$u->id; @endphp
-            <option value="{{ $uid }}" @if($fallback_user_id === $uid) selected="selected" @endif>{{ $u->getFullName() }}</option>
+            @php
+                $uid = (int)$u->id;
+                $is_robot = defined('App\User::TYPE_ROBOT') && (int)$u->type === \App\User::TYPE_ROBOT;
+            @endphp
+            <option value="{{ $uid }}" @if($fallback_user_id === $uid) selected="selected" @endif>{{ $u->getFullName() }}@if($is_robot) {{ __('(Team)') }}@endif</option>
         @endforeach
     </select>
-    <p class="block-help margin-bottom-0">{{ __('If no eligible agent is available, optionally assign to a fallback user. Otherwise the conversation remains unassigned.') }}</p>
+    <p class="block-help margin-bottom-0">{{ __('If no eligible assignee is available, optionally assign to a fallback user or Team. Otherwise the conversation remains unassigned.') }}</p>
     </div>
 </div>
 
@@ -211,10 +236,10 @@
         <div class="controls">
             <label class="checkbox inline plain" style="padding-left:0;">
                 <input type="checkbox" name="mad_audit_enabled" value="1" @if($audit_enabled) checked="checked" @endif>
-                <span>{{ __('Enable lightweight assignment audit log') }}</span>
+                <span>{{ __('Enable assignment audit log') }}</span>
             </label>
         </div>
-        <p class="block-help margin-bottom-0">{{ __('Stores the last 200 assignment decisions per mailbox (assigned/enqueued/skipped).') }}</p>
+        <p class="block-help margin-bottom-0">{{ __('Stores the last 200 assignment decisions per mailbox and writes entries to Manage > Logs > Mailbox Auto Distributor.') }}</p>
     </div>
 </div>
 

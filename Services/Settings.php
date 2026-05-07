@@ -52,6 +52,8 @@ class Settings
 
         $s['override_default_assignee'] = !empty($s['override_default_assignee']) ? 1 : 0;
 
+        $s['assign_moved_unassigned'] = !empty($s['assign_moved_unassigned']) ? 1 : 0;
+
         $s['audit_enabled'] = !empty($s['audit_enabled']) ? 1 : 0;
 
         // Pointer.

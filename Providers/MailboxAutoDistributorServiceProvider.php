@@ -22,6 +22,15 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
         // Migrations.
         $this->loadMigrationsFrom(__DIR__ . '/../Database/Migrations');
 
+        // Make the module audit category available in FreeScout's Manage > Logs screen.
+        \Eventy::addFilter('activity_log.available_logs', function ($logs) {
+            if (!is_array($logs)) {
+                $logs = [];
+            }
+            $logs[] = 'mailbox_auto_distributor';
+            return array_values(array_unique($logs));
+        }, 20, 1);
+
         // Page-specific JS (CSP-safe external script).
         \Eventy::addFilter('javascripts', function ($javascripts) {
             try {
@@ -53,6 +62,9 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
         }, 20, 3);
 
         \Eventy::addAction('conversation.created_by_customer', [$this, 'onConversationCreatedByCustomer'], 20, 3);
+
+        // Optional auto-assign when a moved conversation lands unassigned in the destination mailbox.
+        \Eventy::addAction('conversation.moved', [$this, 'onConversationMoved'], 20, 3);
 
         // Scheduler integration for deferred processing.
         // FreeScout expects a system cron running `php artisan schedule:run`.
@@ -131,8 +143,8 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
         if ($enabled) {
             $validator->after(function ($validator) use ($request) {
                 $users = $request->input('mad_users', []);
-                if (!is_array($users) || !count($users)) {
-                    $validator->errors()->add('mad_users', __('Please select at least one agent.'));
+                if (!is_array($users)) {
+                    $validator->errors()->add('mad_users', __('Please choose a valid agent selection.'));
                 }
 
                 $mode = $request->input('mad_mode');
@@ -168,6 +180,8 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
 
         $overrideDefaultAssignee = (bool)$request->input('mad_override_default_assignee');
 
+        $assignMovedUnassigned = (bool)$request->input('mad_assign_moved_unassigned');
+
         $fallbackUserId = (int)$request->input('mad_fallback_user_id', 0);
 
         $auditEnabled = (bool)$request->input('mad_audit_enabled');
@@ -178,9 +192,9 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
 
         // Normalize IDs.
         $users = array_values(array_unique(array_map('intval', $users)));
-        $users = array_filter($users, function ($id) {
+        $users = array_values(array_filter($users, function ($id) {
             return $id > 0;
-        });
+        }));
 
         $meta = $mailbox->meta[MAILBOXAUTODISTRIBUTOR_MODULE] ?? [];
         if (!is_array($meta)) {
@@ -204,10 +218,16 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
 
         $meta['override_default_assignee'] = $overrideDefaultAssignee ? 1 : 0;
 
+        $meta['assign_moved_unassigned'] = $assignMovedUnassigned ? 1 : 0;
+
         $meta['audit_enabled'] = $auditEnabled ? 1 : 0;
 
-        // If user list changed and last_assigned is no longer present, reset pointer.
-        if (!empty($meta['last_assigned_user_id']) && $users && !in_array((int)$meta['last_assigned_user_id'], $users, true)) {
+        // If the pool is intentionally cleared, or the saved pointer is no longer in the pool, reset it.
+        if (empty($users)) {
+            $meta['last_assigned_user_id'] = 0;
+        } elseif (!empty($meta['last_assigned_user_id'])
+            && !in_array((int)$meta['last_assigned_user_id'], $users, true)
+        ) {
             $meta['last_assigned_user_id'] = 0;
         }
 
@@ -267,6 +287,81 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
         /** @var \Modules\MailboxAutoDistributor\Services\Assigner $assigner */
         $assigner = app(\Modules\MailboxAutoDistributor\Services\Assigner::class);
         $assigner->assignIfEnabled($conversation);
+    }
+
+
+    /**
+     * Optionally distributes conversations that become unassigned after being moved into this mailbox.
+     *
+     * This only runs when the destination mailbox setting is enabled. It keeps manual assignments intact
+     * and uses the existing assignment pipeline, including Workflows-first defer mode, sticky assignment,
+     * exclusions, fallback assignee, and audit logging.
+     *
+     * @param mixed $conversation Conversation moved into a destination mailbox.
+     * @param mixed|null $user User who moved the conversation.
+     * @param mixed|null $prevMailbox Previous mailbox model.
+     */
+    public function onConversationMoved($conversation, $user = null, $prevMailbox = null)
+    {
+        static $handledConversationIds = [];
+
+        if (!is_object($conversation) || empty($conversation->id)) {
+            return;
+        }
+
+        $conversationId = (int)$conversation->id;
+        if ($conversationId <= 0 || isset($handledConversationIds[$conversationId])) {
+            return;
+        }
+        $handledConversationIds[$conversationId] = true;
+
+        try {
+            /** @var \App\Conversation|null $conversationFresh */
+            $conversationFresh = \App\Conversation::find($conversationId);
+            if (!$conversationFresh) {
+                return;
+            }
+
+            // Only react when the moved ticket is still unassigned in the destination mailbox.
+            if (!empty($conversationFresh->user_id)) {
+                return;
+            }
+
+            // Keep this focused on normal open mailbox queues.
+            if ((int)$conversationFresh->state !== \App\Conversation::STATE_PUBLISHED) {
+                return;
+            }
+
+            if (!in_array((int)$conversationFresh->status, [
+                \App\Conversation::STATUS_ACTIVE,
+                \App\Conversation::STATUS_PENDING,
+            ], true)) {
+                return;
+            }
+
+            /** @var \App\Mailbox|null $mailbox */
+            $mailbox = \App\Mailbox::find((int)$conversationFresh->mailbox_id);
+            if (!$mailbox) {
+                return;
+            }
+
+            /** @var Settings $settings */
+            $settings = app(Settings::class);
+            $meta = $settings->forMailbox($mailbox);
+            if (empty($meta['enabled']) || empty($meta['assign_moved_unassigned'])) {
+                return;
+            }
+
+            /** @var \Modules\MailboxAutoDistributor\Services\Assigner $assigner */
+            $assigner = app(\Modules\MailboxAutoDistributor\Services\Assigner::class);
+            $assigner->assignIfEnabled($conversationFresh, [
+                'source' => 'moved_unassigned',
+                'moved_by_user_id' => (is_object($user) && !empty($user->id)) ? (int)$user->id : null,
+                'previous_mailbox_id' => (is_object($prevMailbox) && !empty($prevMailbox->id)) ? (int)$prevMailbox->id : null,
+            ]);
+        } catch (\Throwable $e) {
+            \Helper::logException($e);
+        }
     }
 
     protected function registerTranslations()

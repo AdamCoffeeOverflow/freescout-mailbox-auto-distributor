@@ -2,6 +2,7 @@
 
 namespace Modules\MailboxAutoDistributor\Services;
 
+use App\ActivityLog;
 use App\Conversation;
 use App\Folder;
 use App\Mailbox;
@@ -13,6 +14,8 @@ use Modules\MailboxAutoDistributor\Services\Settings;
 
 class Assigner
 {
+    const CORE_LOG_NAME = 'mailbox_auto_distributor';
+
     public function __construct()
     {
         // Make the module alias constant available even if service is resolved
@@ -25,9 +28,9 @@ class Assigner
     /**
      * Entry point from events: respects "defer/workflows-first" mode.
      */
-    public function assignIfEnabled(Conversation $conversation): void
+    public function assignIfEnabled(Conversation $conversation, array $context = []): void
     {
-        $this->assignInternal($conversation, false, ['source' => 'event']);
+        $this->assignInternal($conversation, false, $context + ['source' => 'event']);
     }
 
     /**
@@ -106,15 +109,15 @@ class Assigner
                     if ($oldFolderId && $oldFolderId !== $newFolderId) {
                         $oldFolder = Folder::find($oldFolderId);
                         if ($oldFolder) {
-	                            // Force immediate refresh even if FreeScout is configured to
-	                            // update counters in background (queue worker might not be running).
-	                            $oldFolder->updateCountersNow();
+                                // Force immediate refresh even if FreeScout is configured to
+                                // update counters in background (queue worker might not be running).
+                                $oldFolder->updateCountersNow();
                         }
                     }
                     if ($newFolderId) {
                         $newFolder = Folder::find($newFolderId);
                         if ($newFolder) {
-	                            $newFolder->updateCountersNow();
+                                $newFolder->updateCountersNow();
                         }
                     }
 
@@ -148,17 +151,9 @@ class Assigner
                 return;
             }
 
-            $mailboxUserIds = $mailbox->users()->pluck('users.id')->toArray();
-            $eligible = array_values(array_intersect($eligible, $mailboxUserIds));
+            $eligible = $this->resolveAssignablePool($mailbox, $eligible);
             if (!$eligible) {
-                $this->tryFallback($mailbox, $meta, $conversation, $context, 'Pool users have no mailbox access');
-                return;
-            }
-
-            $activeUsers = User::whereIn('id', $eligible)->get()->filter(function ($u) { return $u->isActive(); })->pluck('id')->toArray();
-            $eligible = array_values(array_intersect($eligible, $activeUsers));
-            if (!$eligible) {
-                $this->tryFallback($mailbox, $meta, $conversation, $context, 'Pool users inactive');
+                $this->tryFallback($mailbox, $meta, $conversation, $context, 'Pool assignees inactive or missing mailbox access');
                 return;
             }
 
@@ -204,13 +199,13 @@ class Assigner
             if ($oldFolderId && $oldFolderId !== $newFolderId) {
                 $oldFolder = Folder::find($oldFolderId);
                 if ($oldFolder) {
-	                    $oldFolder->updateCountersNow();
+                        $oldFolder->updateCountersNow();
                 }
             }
             if ($newFolderId) {
                 $newFolder = Folder::find($newFolderId);
                 if ($newFolder) {
-	                    $newFolder->updateCountersNow();
+                        $newFolder->updateCountersNow();
                 }
             }
 
@@ -251,6 +246,59 @@ class Assigner
         );
     }
 
+    /**
+     * Normalize selected mailbox assignees for distribution.
+     *
+     * FreeScout's Teams module represents teams as robot users. Those records can be assigned to
+     * conversations, but they should not be filtered out by human-agent-only active checks.
+     */
+    protected function resolveAssignablePool(Mailbox $mailbox, array $selectedIds): array
+    {
+        $selectedIds = array_values(array_unique(array_map('intval', $selectedIds)));
+        $selectedIds = array_values(array_filter($selectedIds, function ($id) {
+            return $id > 0;
+        }));
+
+        if (!$selectedIds) {
+            return [];
+        }
+
+        $mailboxUserIds = $mailbox->users()->pluck('users.id')->toArray();
+        $mailboxUserIds = array_values(array_unique(array_map('intval', $mailboxUserIds)));
+        $selectedIds = array_values(array_intersect($selectedIds, $mailboxUserIds));
+
+        if (!$selectedIds) {
+            return [];
+        }
+
+        $users = User::whereIn('id', $selectedIds)->get()->keyBy('id');
+        $assignable = [];
+
+        foreach ($selectedIds as $id) {
+            $user = $users->get($id);
+            if ($user && $this->isAssignableActor($user)) {
+                $assignable[] = (int)$id;
+            }
+        }
+
+        return $assignable;
+    }
+
+    /**
+     * Human users must be active. Robot users are module-owned assignable actors such as Teams.
+     */
+    protected function isAssignableActor(User $user): bool
+    {
+        $typeRobot = defined(User::class.'::TYPE_ROBOT') ? constant(User::class.'::TYPE_ROBOT') : 2;
+        $statusDeleted = defined(User::class.'::STATUS_DELETED') ? constant(User::class.'::STATUS_DELETED') : 3;
+
+        if ((int)$user->type === (int)$typeRobot) {
+            return (int)$user->status !== (int)$statusDeleted;
+        }
+
+        return $user->isActive();
+    }
+
     protected function tryFallback(Mailbox $mailbox, array $meta, Conversation $conversation, array $context, string $reason): void
     {
         $fallbackId = (int)($meta['fallback_user_id'] ?? 0);
@@ -261,18 +309,11 @@ class Assigner
             return;
         }
 
-        // Validate fallback is active and has mailbox access.
-        $mailboxUserIds = $mailbox->users()->pluck('users.id')->toArray();
-        if (!in_array($fallbackId, $mailboxUserIds, true)) {
-            $this->audit($meta, (int)$mailbox->id, (int)$conversation->id, null, 'skipped', null, 'Fallback has no mailbox access', [
-                'source' => $context['source'] ?? 'event',
-            ]);
-            return;
-        }
-
-        $user = User::find($fallbackId);
-        if (!$user || !$user->isActive()) {
-            $this->audit($meta, (int)$mailbox->id, (int)$conversation->id, null, 'skipped', null, 'Fallback inactive', [
+        // Validate fallback is assignable and has mailbox access. Teams are stored as robot users,
+        // so do not require a normal human-agent active check for them.
+        $fallbackPool = $this->resolveAssignablePool($mailbox, [$fallbackId]);
+        if (!in_array($fallbackId, $fallbackPool, true)) {
+            $this->audit($meta, (int)$mailbox->id, (int)$conversation->id, null, 'skipped', null, 'Fallback inactive or missing mailbox access', [
                 'source' => $context['source'] ?? 'event',
             ]);
             return;
@@ -291,13 +332,13 @@ class Assigner
         if ($oldFolderId && $oldFolderId !== $newFolderId) {
             $oldFolder = Folder::find($oldFolderId);
             if ($oldFolder) {
-	                $oldFolder->updateCountersNow();
+                    $oldFolder->updateCountersNow();
             }
         }
         if ($newFolderId) {
             $newFolder = Folder::find($newFolderId);
             if ($newFolder) {
-	                $newFolder->updateCountersNow();
+                    $newFolder->updateCountersNow();
             }
         }
 
@@ -426,6 +467,16 @@ class Assigner
                 'meta' => $extraMeta,
             ]);
 
+            $this->writeCoreActivityLog(
+                $mailboxId,
+                $conversationId,
+                $assignedUserId,
+                $action,
+                $mode,
+                $reason,
+                $extraMeta
+            );
+
             // Prune to last 200 per mailbox to avoid growth.
             $keep = 200;
             $ids = AuditLog::where('mailbox_id', $mailboxId)
@@ -439,6 +490,64 @@ class Assigner
             }
         } catch (\Throwable $e) {
             // Never break ticket creation due to logging.
+        }
+    }
+
+    protected function writeCoreActivityLog(
+        int $mailboxId,
+        int $conversationId,
+        ?int $assignedUserId,
+        string $action,
+        ?string $mode,
+        ?string $reason,
+        array $extraMeta = []
+    ): void {
+        try {
+            if (!class_exists(ActivityLog::class)) {
+                return;
+            }
+
+            $description = 'Mailbox Auto-Distributor: '.$action;
+            if ($mode) {
+                $description .= ' via '.$mode;
+            }
+
+            $properties = [
+                'mailbox_id' => $mailboxId,
+                'conversation_id' => $conversationId,
+                'assigned_user_id' => $assignedUserId,
+                'action' => $action,
+                'mode' => $mode,
+                'reason' => $reason,
+                'source' => $extraMeta['source'] ?? null,
+            ];
+
+            foreach ($extraMeta as $key => $value) {
+                if (!array_key_exists($key, $properties)) {
+                    $properties[$key] = $value;
+                }
+            }
+
+            $data = [
+                'log_name' => self::CORE_LOG_NAME,
+                'description' => $description,
+                'subject_id' => $conversationId,
+                'subject_type' => Conversation::class,
+                'properties' => $properties,
+            ];
+
+            if (\Auth::check()) {
+                $data['causer_id'] = (int)\Auth::id();
+                $data['causer_type'] = User::class;
+            }
+
+            ActivityLog::create($data);
+        } catch (\Throwable $e) {
+            try {
+                \Log::error('[MailboxAutoDistributor] Failed to write FreeScout activity log: '.$e->getMessage());
+            } catch (\Throwable $ignored) {
+                // Never break ticket creation due to logging.
+            }
         }
     }
 

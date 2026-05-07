@@ -11,12 +11,12 @@ Author: AdamCoffeeOverflow
 </a>
 
 # freescout-mailbox-auto-distributor
-Automatically assigns new incoming customer conversations in a mailbox to a selected agent pool
+Automatically assigns new incoming customer conversations, and optionally moved unassigned conversations, in a mailbox to a selected assignee pool
 
 <img width="800" height="900" alt="Screenshot 2026-02-14 143256" src="https://github.com/user-attachments/assets/b00f7099-9346-4ef1-8156-f7091f23d7eb" />
 
 - **Round-robin (rotate)**
-- **Least open (even by workload)** — assigns to the agent with the fewest **Active + Pending** conversations in the same mailbox.
+- **Least open (even by workload)** — assigns to the assignee with the fewest **Active + Pending** conversations in the same mailbox.
 
 ## Install
 1. Download the **Release** Version for easy install (Do not download via **<> Code link**)
@@ -32,7 +32,8 @@ Go to **Mailboxes → (your mailbox) → Edit Mailbox** and scroll to **Auto-Dis
 
 - Enable Auto-Distributor
 - Choose a distribution mode
-- Select eligible agents
+- Select eligible agents or Teams
+- Optional: enable **Moved tickets** to distribute conversations moved into this mailbox when they land unassigned
 
 Settings are stored **per mailbox** (mailbox meta), so each mailbox can have its own pool and mode.
 
@@ -48,14 +49,18 @@ If a user cannot update mailbox settings, they will not see or be able to change
 ## Behavior
 
 - Runs on **incoming customer-created conversations**.
+- Optional **Moved tickets** setting: when FreeScout moves a conversation into this mailbox and it lands unassigned, Auto-Distributor applies the same mailbox distribution rules.
 - By default, assigns only if the conversation is **unassigned**.
 - If the mailbox has a **default assignee** configured, enable **Override default assignee** in the module settings to let the pool assignment take precedence.
 - Does not change tags/statuses/threads.
 
 ## Notes
 
+- Teams module compatibility: Teams can be selected as assignees when they have access to the mailbox.
+- Assignee emails are not displayed in the mailbox settings pool to avoid exposing addresses unnecessarily.
+
 - Least-open counts only **Active + Pending** conversations.
-- If the eligible agent pool is empty or invalid, the module does nothing (conversation stays unassigned).
+- If the eligible assignee pool is empty or invalid, the module does nothing (conversation stays unassigned).
 
 ## License
 
@@ -92,7 +97,7 @@ If you cannot run cron, enable **Web fallback (no-cron mode)**. This is less rel
 
 ## Migrations
 
-This module includes database tables for deferred assignments and audit logs. After installing/updating, run:
+This module includes database tables for deferred assignments and audit logs. When diagnostics are enabled for a mailbox, entries are also written to **Manage > Logs > Mailbox Auto Distributor**. After installing/updating, run:
 
 ```bash
 php artisan migrate

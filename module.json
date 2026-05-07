@@ -1,8 +1,8 @@
 {
   "name": "Mailbox Auto-Distributor",
   "alias": "mailboxautodistributor",
-  "description": "Automatically assigns new mailbox conversations to a selected agent pool using round-robin or least-open distribution.",
-  "version": "2.0.0",
+  "description": "Automatically assigns new mailbox conversations to a selected assignee pool using round-robin or least-open distribution.",
+  "version": "2.1.4",
   "detailsUrl": "https://github.com/AdamCoffeeOverflow/freescout-mailbox-auto-distributor",
   "author": "AdamCoffeeOverflow",
   "authorUrl": "https://github.com/AdamCoffeeOverflow",

@@ -27,6 +27,10 @@ return [
         // override it with the module pool assignment.
         'override_default_assignee' => 1,
 
+        // Moved tickets: when FreeScout moves a conversation into this mailbox
+        // and it lands unassigned, optionally distribute it using this mailbox's pool.
+        'assign_moved_unassigned' => 0,
+
         // Diagnostics
         'audit_enabled' => 0,
     ],
