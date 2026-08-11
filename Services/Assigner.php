@@ -26,24 +26,81 @@ class Assigner
     }
 
     /**
-     * Entry point from events: respects "defer/workflows-first" mode.
+     * Backward-compatible event entry point. Event-driven callers are deliberately queue-only so
+     * assignment never mutates a Conversation inside FreeScout's notification lifecycle.
      */
     public function assignIfEnabled(Conversation $conversation, array $context = []): void
     {
-        $this->assignInternal($conversation, false, $context + ['source' => 'event']);
+        $this->queueIfEnabled($conversation, $context + ['source' => 'event']);
     }
 
     /**
-     * Used by deferred processor: bypasses "defer/workflows-first" and attempts assignment immediately.
+     * Persist a pending assignment without changing the Conversation.
+     *
+     * FreeScout 1.8.233 registers notification events with the live Conversation model and processes
+     * them later. Changing user_id in the originating hook can therefore change notification recipient
+     * selection and expose the 1.8.233 BroadcastNotification object/int regression. This method is the
+     * compatibility boundary: hooks enqueue only; the scheduler performs assignment later.
+     */
+    public function queueIfEnabled(Conversation $conversation, array $context = []): bool
+    {
+        $mailboxId = (int)$conversation->mailbox_id;
+        $conversationId = (int)$conversation->id;
+        if (!$mailboxId || !$conversationId) {
+            return false;
+        }
+
+        return (bool)DB::transaction(function () use ($mailboxId, $conversationId, $context) {
+            $mailbox = Mailbox::find($mailboxId);
+            if (!$mailbox) {
+                return false;
+            }
+
+            /** @var Settings $settings */
+            $settings = app(Settings::class);
+            $meta = $settings->forMailbox($mailbox);
+            if (empty($meta['enabled'])) {
+                return false;
+            }
+
+            $conversationFresh = Conversation::where('id', $conversationId)->lockForUpdate()->first();
+            if (!$conversationFresh || (int)$conversationFresh->mailbox_id !== $mailboxId) {
+                return false;
+            }
+
+            // Respect an existing manual/workflow assignment. The mailbox default may be replaced
+            // later when the explicit override option is enabled, but it is left untouched here.
+            if (!empty($conversationFresh->user_id)) {
+                $mailboxDefault = (int)($mailbox->ticket_assignee ?? 0);
+                $canOverrideDefault = !empty($meta['override_default_assignee'])
+                    && $mailboxDefault > 0
+                    && (int)$conversationFresh->user_id === $mailboxDefault;
+                if (!$canOverrideDefault) {
+                    return false;
+                }
+            }
+
+            // Workflows-first adds its configured delay. Otherwise the row is due immediately and
+            // will normally be picked up on the next scheduler pass (typically within one minute).
+            $minutes = !empty($meta['defer_enabled']) ? (int)($meta['defer_minutes'] ?? 5) : 0;
+            $minutes = max(0, min(60, $minutes));
+
+            $this->enqueueDeferred($meta, $mailboxId, $conversationId, $minutes, $context);
+            return true;
+        }, 3);
+    }
+
+    /**
+     * Used only by the pending processor. Assignment occurs outside the originating FreeScout hook.
      *
      * @param array $context Extra meta for audit/debugging.
      */
     public function assignNow(Conversation $conversation, array $context = []): void
     {
-        $this->assignInternal($conversation, true, $context + ['source' => 'manual']);
+        $this->assignInternal($conversation, $context + ['source' => 'pending_worker']);
     }
 
-    protected function assignInternal(Conversation $conversation, bool $ignoreDefer, array $context = []): void
+    protected function assignInternal(Conversation $conversation, array $context = []): void
     {
         $mailboxId = (int)$conversation->mailbox_id;
         if (!$mailboxId) {
@@ -51,7 +108,7 @@ class Assigner
         }
 
         // Transaction protects round-robin pointer from race conditions.
-        DB::transaction(function () use ($mailboxId, $conversation, $ignoreDefer, $context) {
+        DB::transaction(function () use ($mailboxId, $conversation, $context) {
             /** @var Mailbox|null $mailbox */
             $mailbox = Mailbox::where('id', $mailboxId)->lockForUpdate()->first();
             if (!$mailbox) {
@@ -85,61 +142,18 @@ class Assigner
             }
 
             // Exclusions: skip if any excluded tag is present.
-            if ($this->isExcludedByTags($conversation, $meta)) {
+            if ($this->isExcludedByTags($conversationFresh, $meta)) {
                 $this->audit($meta, $mailboxId, (int)$conversation->id, null, 'skipped', null, 'Excluded by tag', [
                     'source' => $context['source'] ?? 'event',
                 ]);
                 return;
             }
 
-            // Defer mode (Workflows-first): enqueue and return.
-            if (!$ignoreDefer && !empty($meta['defer_enabled'])) {
-                $minutes = (int)($meta['defer_minutes'] ?? 5);
-                $minutes = max(1, min(60, $minutes));
-
-                // If mailbox default assignee pre-assigned the conversation and we are configured to override it,
-                // unassign now so Workflows (or other automation) can still do its job.
-                if ($wasDefaultAssigned) {
-                    $prevUserId = (int)$conversationFresh->user_id;
-                    $oldFolderId = (int)$conversationFresh->folder_id;
-                    $conversationFresh->setUser(-1);
-                    $conversationFresh->save();
-
-                    $newFolderId = (int)$conversationFresh->folder_id;
-                    if ($oldFolderId && $oldFolderId !== $newFolderId) {
-                        $oldFolder = Folder::find($oldFolderId);
-                        if ($oldFolder) {
-                                // Force immediate refresh even if FreeScout is configured to
-                                // update counters in background (queue worker might not be running).
-                                $oldFolder->updateCountersNow();
-                        }
-                    }
-                    if ($newFolderId) {
-                        $newFolder = Folder::find($newFolderId);
-                        if ($newFolder) {
-                                $newFolder->updateCountersNow();
-                        }
-                    }
-
-                    // Mine counters are computed by user_id (not by folder_id), so refresh them explicitly.
-                    if ($prevUserId > 0) {
-                        $this->updateMineFolderCountersNow($mailboxId, $prevUserId);
-                    }
-                }
-
-                $this->enqueueDeferred($meta, $mailboxId, (int)$conversation->id, $minutes);
-
-                $this->audit($meta, $mailboxId, (int)$conversation->id, null, 'enqueued', 'deferred', null, [
-                    'run_in_minutes' => $minutes,
-                    'source' => $context['source'] ?? 'event',
-                ]);
-                return;
-            }
 
             $eligible = $meta['users'] ?? [];
             if (!is_array($eligible) || !count($eligible)) {
                 // Fallback (optional)
-                $this->tryFallback($mailbox, $meta, $conversation, $context, 'Pool empty');
+                $this->tryFallback($mailbox, $meta, $conversationFresh, $context, 'Pool empty');
                 return;
             }
 
@@ -147,13 +161,13 @@ class Assigner
             $eligible = array_values(array_unique(array_map('intval', $eligible)));
             $eligible = array_filter($eligible, function ($id) { return $id > 0; });
             if (!$eligible) {
-                $this->tryFallback($mailbox, $meta, $conversation, $context, 'No valid users in pool');
+                $this->tryFallback($mailbox, $meta, $conversationFresh, $context, 'No valid users in pool');
                 return;
             }
 
             $eligible = $this->resolveAssignablePool($mailbox, $eligible);
             if (!$eligible) {
-                $this->tryFallback($mailbox, $meta, $conversation, $context, 'Pool assignees inactive or missing mailbox access');
+                $this->tryFallback($mailbox, $meta, $conversationFresh, $context, 'Pool assignees inactive or missing mailbox access');
                 return;
             }
 
@@ -164,7 +178,7 @@ class Assigner
             if (!empty($meta['sticky_enabled'])) {
                 $days = (int)($meta['sticky_days'] ?? 60);
                 $days = max(1, min(365, $days));
-                $stickyUserId = $this->findStickyAssignee($conversation, $mailboxId, $days, $eligible);
+                $stickyUserId = $this->findStickyAssignee($conversationFresh, $mailboxId, $days, $eligible);
             }
 
             $mode = $meta['mode'] ?? 'round_robin';
@@ -182,7 +196,7 @@ class Assigner
             }
 
             if (!$selectedUserId) {
-                $this->tryFallback($mailbox, $meta, $conversation, $context, 'No eligible assignee selected');
+                $this->tryFallback($mailbox, $meta, $conversationFresh, $context, 'No eligible assignee selected');
                 return;
             }
 
@@ -199,13 +213,13 @@ class Assigner
             if ($oldFolderId && $oldFolderId !== $newFolderId) {
                 $oldFolder = Folder::find($oldFolderId);
                 if ($oldFolder) {
-                        $oldFolder->updateCountersNow();
+                    $oldFolder->updateCountersNow();
                 }
             }
             if ($newFolderId) {
                 $newFolder = Folder::find($newFolderId);
                 if ($newFolder) {
-                        $newFolder->updateCountersNow();
+                    $newFolder->updateCountersNow();
                 }
             }
 
@@ -227,7 +241,7 @@ class Assigner
         }, 3);
     }
 
-    protected function enqueueDeferred(array $meta, int $mailboxId, int $conversationId, int $minutes): void
+    protected function enqueueDeferred(array $meta, int $mailboxId, int $conversationId, int $minutes, array $context = []): void
     {
         // Upsert by conversation_id to avoid duplicates.
         PendingAssignment::updateOrCreate(
@@ -235,12 +249,14 @@ class Assigner
             [
                 'mailbox_id' => $mailboxId,
                 'run_at' => now()->addMinutes($minutes),
-                'status' => 'pending',
+                'status' => 'waiting',
+                'attempts' => 0,
                 'processed_at' => null,
-                'reason' => null,
+                'reason' => 'Waiting for FreeScout notification lifecycle',
                 'snapshot' => [
                     'mode' => $meta['mode'] ?? 'round_robin',
                     'users' => $meta['users'] ?? [],
+                    'source' => isset($context['source']) ? substr((string)$context['source'], 0, 64) : null,
                 ],
             ]
         );
@@ -299,32 +315,38 @@ class Assigner
         return $user->isActive();
     }
 
-    protected function tryFallback(Mailbox $mailbox, array $meta, Conversation $conversation, array $context, string $reason): void
+    protected function tryFallback(Mailbox $mailbox, array $meta, Conversation $conversationFresh, array $context, string $reason): void
     {
         $fallbackId = (int)($meta['fallback_user_id'] ?? 0);
         if (!$fallbackId) {
-            $this->audit($meta, (int)$mailbox->id, (int)$conversation->id, null, 'skipped', null, $reason, [
+            $this->audit($meta, (int)$mailbox->id, (int)$conversationFresh->id, null, 'skipped', null, $reason, [
                 'source' => $context['source'] ?? 'event',
             ]);
             return;
         }
 
-        // Validate fallback is assignable and has mailbox access. Teams are stored as robot users,
-        // so do not require a normal human-agent active check for them.
         $fallbackPool = $this->resolveAssignablePool($mailbox, [$fallbackId]);
         if (!in_array($fallbackId, $fallbackPool, true)) {
-            $this->audit($meta, (int)$mailbox->id, (int)$conversation->id, null, 'skipped', null, 'Fallback inactive or missing mailbox access', [
+            $this->audit($meta, (int)$mailbox->id, (int)$conversationFresh->id, null, 'skipped', null, 'Fallback inactive or missing mailbox access', [
                 'source' => $context['source'] ?? 'event',
             ]);
             return;
         }
 
-        $conversationFresh = Conversation::where('id', $conversation->id)->lockForUpdate()->first();
-        if (!$conversationFresh || !empty($conversationFresh->user_id)) {
-            return;
+        // Respect existing workflow/manual assignments. The only existing assignment that may be
+        // replaced is the mailbox default when the explicit override setting is enabled.
+        if (!empty($conversationFresh->user_id)) {
+            $mailboxDefault = (int)($mailbox->ticket_assignee ?? 0);
+            if (empty($meta['override_default_assignee'])
+                || !$mailboxDefault
+                || (int)$conversationFresh->user_id !== $mailboxDefault
+            ) {
+                return;
+            }
         }
 
         $oldFolderId = (int)$conversationFresh->folder_id;
+        $prevUserId = (int)$conversationFresh->user_id;
         $conversationFresh->setUser($fallbackId);
         $conversationFresh->save();
 
@@ -332,20 +354,22 @@ class Assigner
         if ($oldFolderId && $oldFolderId !== $newFolderId) {
             $oldFolder = Folder::find($oldFolderId);
             if ($oldFolder) {
-                    $oldFolder->updateCountersNow();
+                $oldFolder->updateCountersNow();
             }
         }
         if ($newFolderId) {
             $newFolder = Folder::find($newFolderId);
             if ($newFolder) {
-                    $newFolder->updateCountersNow();
+                $newFolder->updateCountersNow();
             }
         }
 
-        // Mine counters are computed by user_id (not by folder_id), so refresh them explicitly.
-        $this->updateMineFolderCountersNow((int)$mailbox->id, (int)$fallbackId);
+        if ($prevUserId > 0 && $prevUserId !== $fallbackId) {
+            $this->updateMineFolderCountersNow((int)$mailbox->id, $prevUserId);
+        }
+        $this->updateMineFolderCountersNow((int)$mailbox->id, $fallbackId);
 
-        $this->audit($meta, (int)$mailbox->id, (int)$conversation->id, $fallbackId, 'assigned', 'fallback', $reason, [
+        $this->audit($meta, (int)$mailbox->id, (int)$conversationFresh->id, $fallbackId, 'assigned', 'fallback', $reason, [
             'source' => $context['source'] ?? 'event',
         ]);
     }
@@ -369,7 +393,7 @@ class Assigner
             try {
                 $tags = $conversation->tags()->pluck('name')->toArray();
             } catch (\Throwable $e) {
-                // ignore
+                $this->logUnexpected('tag exclusion lookup', $e);
             }
         }
         if (!$tags && property_exists($conversation, 'tags') && is_array($conversation->tags)) {
@@ -406,6 +430,7 @@ class Assigner
             ->where('customer_id', $customerId)
             ->where('id', '!=', $conversation->id)
             ->whereNotNull('user_id')
+            ->where('state', Conversation::STATE_PUBLISHED)
             ->where('created_at', '>=', $since)
             ->orderBy('created_at', 'desc')
             ->limit(25)
@@ -439,14 +464,17 @@ class Assigner
         $pattern = '/^(' . implode('|', array_map('preg_quote', $prefixes)) . ')\s*:\s*/iu';
         for ($i = 0; $i < 5; $i++) {
             $new = preg_replace($pattern, '', $s);
-            if ($new === $s) {
+            if ($new === null || $new === $s) {
                 break;
             }
             $s = trim($new);
         }
 
         // Collapse whitespace.
-        $s = preg_replace('/\s+/u', ' ', $s);
+        $collapsed = preg_replace('/\s+/u', ' ', $s);
+        if ($collapsed !== null) {
+            $s = $collapsed;
+        }
         return trim($s);
     }
 
@@ -489,7 +517,7 @@ class Assigner
                 AuditLog::whereIn('id', $ids)->delete();
             }
         } catch (\Throwable $e) {
-            // Never break ticket creation due to logging.
+            $this->logUnexpected('module audit logging', $e);
         }
     }
 
@@ -543,11 +571,7 @@ class Assigner
 
             ActivityLog::create($data);
         } catch (\Throwable $e) {
-            try {
-                \Log::error('[MailboxAutoDistributor] Failed to write FreeScout activity log: '.$e->getMessage());
-            } catch (\Throwable $ignored) {
-                // Never break ticket creation due to logging.
-            }
+            $this->logUnexpected('FreeScout activity logging', $e);
         }
     }
 
@@ -597,6 +621,7 @@ class Assigner
             ->where('mailbox_id', $mailboxId)
             ->whereIn('user_id', $eligible)
             ->whereIn('status', [Conversation::STATUS_ACTIVE, Conversation::STATUS_PENDING])
+            ->where('state', Conversation::STATE_PUBLISHED)
             ->groupBy('user_id')
             ->pluck('c', 'user_id')
             ->toArray();
@@ -644,7 +669,19 @@ class Assigner
                 $mineFolder->updateCountersNow();
             }
         } catch (\Throwable $e) {
-            // Ignore.
+            $this->logUnexpected('Mine folder counter refresh', $e);
+        }
+    }
+
+    protected function logUnexpected(string $operation, \Throwable $e): void
+    {
+        try {
+            \Log::error(
+                '[MailboxAutoDistributor] '.$operation.' failed: '.get_class($e).' code='.(string)$e->getCode()
+            );
+        } catch (\Throwable $ignored) {
+            // Logging must never change assignment outcome.
         }
     }
 }
+

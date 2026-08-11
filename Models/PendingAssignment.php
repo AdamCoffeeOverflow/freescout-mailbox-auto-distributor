@@ -13,12 +13,14 @@ class PendingAssignment extends Model
         'conversation_id',
         'run_at',
         'status',
+        'attempts',
         'processed_at',
         'reason',
         'snapshot',
     ];
 
     protected $casts = [
+        'attempts' => 'integer',
         'run_at' => 'datetime',
         'processed_at' => 'datetime',
         'snapshot' => 'array',

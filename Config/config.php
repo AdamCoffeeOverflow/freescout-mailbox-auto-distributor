@@ -11,6 +11,8 @@ return [
         // Workflows-first (defer assignment)
         'defer_enabled' => 0,
         'defer_minutes' => 5,
+        // Legacy setting retained for upgrade compatibility only. In-request processing is disabled
+        // because it can re-enter FreeScout 1.8.233 notification lifecycles.
         'web_fallback' => 0,
 
         // Sticky assignment
@@ -42,5 +44,12 @@ return [
         'every_minutes' => 1,
         // Max items to process per run.
         'limit' => 50,
+        // Deferred rows are claimed before work, retried with bounded exponential backoff,
+        // and stale claims are recovered on the next scheduler pass.
+        'max_attempts' => 3,
+        'retry_base_minutes' => 2,
+        // Safety recovery only: normal waiting rows are released by subscription.process_events.
+        'stale_waiting_minutes' => 30,
+        'stale_processing_minutes' => 10,
     ],
 ];

@@ -8,12 +8,13 @@
     if (!is_array($selected_users)) {
         $selected_users = [];
     }
+    $selected_users = array_values(array_unique(array_filter(array_map('intval', $selected_users), function ($id) {
+        return $id > 0;
+    })));
 
     $defer_enabled = (int)old('mad_defer_enabled', $mad['defer_enabled'] ?? 0);
     $defer_minutes = (int)old('mad_defer_minutes', $mad['defer_minutes'] ?? 5);
     $defer_minutes = max(1, min(60, $defer_minutes));
-    $web_fallback = (int)old('mad_web_fallback', $mad['web_fallback'] ?? 0);
-
     $sticky_enabled = (int)old('mad_sticky_enabled', $mad['sticky_enabled'] ?? 0);
     $sticky_days = (int)old('mad_sticky_days', $mad['sticky_days'] ?? 60);
     $sticky_days = max(1, min(365, $sticky_days));
@@ -79,7 +80,7 @@
                     <div class="col-sm-6" style="padding-left:0;">
                         <div class="checkbox" style="margin-top:0;">
                             <label for="mad-user-{{ $uid }}" style="font-weight: normal;">
-                                <input id="mad-user-{{ $uid }}" type="checkbox" name="mad_users[]" value="{{ $uid }}" @if(in_array($uid, $selected_users)) checked="checked" @endif>
+                                <input id="mad-user-{{ $uid }}" type="checkbox" name="mad_users[]" value="{{ $uid }}" @if(in_array($uid, $selected_users, true)) checked="checked" @endif>
                                 {{ $u->getFullName() }}
                                 @if($is_robot)
                                     <span class="label label-info">{{ __('Team') }}</span>
@@ -134,7 +135,7 @@
 <div class="form-group">
     <div class="col-sm-6 col-sm-offset-2">
         <h4 class="margin-top-10 margin-bottom-5">{{ __('Compatibility') }}</h4>
-        <p class="block-help margin-top-0 margin-bottom-0">{{ __('If you use the Workflows module (or other automation) for assignment, enable Workflows-first to let it assign first. Auto-Distributor will only assign if still unassigned after a short delay.') }}</p>
+        <p class="block-help margin-top-0 margin-bottom-0">{{ __('For FreeScout 1.8.233 compatibility, new and moved conversations are always queued and assigned by the scheduler instead of being changed inside FreeScout notification hooks. Workflows-first adds an extra delay before assignment.') }}</p>
     </div>
 </div>
 
@@ -154,22 +155,11 @@
     <label class="col-sm-2 control-label">{{ __('Defer minutes') }}</label>
     <div class="col-sm-6">
         <input type="number" min="1" max="60" class="form-control input-sized" name="mad_defer_minutes" value="{{ $defer_minutes }}">
-        <p class="block-help margin-bottom-0">{{ __('Recommended: 5 minutes. Requires a cron job to process pending assignments (see README).') }}</p>
+        <p class="block-help margin-bottom-0">{{ __('Recommended: 5 minutes when Workflows-first is enabled. The FreeScout scheduler/cron is required for all auto-distribution in this compatibility release.') }}</p>
     </div>
 </div>
 
-<div class="form-group">
-    <label class="col-sm-2 control-label">{{ __('No cron') }}</label>
-    <div class="col-sm-6">
-        <div class="controls">
-            <label class="checkbox inline plain" style="padding-left:0;">
-                <input type="checkbox" name="mad_web_fallback" value="1" @if($web_fallback) checked="checked" @endif>
-                <span>{{ __('Web fallback processing') }}</span>
-            </label>
-        </div>
-        <p class="block-help margin-bottom-0">{{ __('If you cannot run cron, pending assignments will be processed opportunistically when new customer tickets arrive. Cron is still recommended for best reliability.') }}</p>
-    </div>
-</div>
+
 
 <hr>
 

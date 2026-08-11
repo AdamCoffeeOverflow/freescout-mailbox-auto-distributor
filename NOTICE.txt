@@ -11,4 +11,4 @@ If you run this module as part of a network service (e.g., a FreeScout instance 
 you must make the corresponding code of the version running on the server available to users who
 interact with it over the network, as required by the license.
 
-Build date: 2026-02-14
+Build date: 2026-08-11

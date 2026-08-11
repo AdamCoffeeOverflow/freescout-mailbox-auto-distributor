@@ -11,6 +11,12 @@ if (!defined('MAILBOXAUTODISTRIBUTOR_MODULE')) {
 
 class MailboxAutoDistributorServiceProvider extends ServiceProvider
 {
+    const MAX_POOL_SIZE = 100;
+
+    /** @var array<int,bool> Conversation IDs queued in the current FreeScout lifecycle. */
+    protected $queuedLifecycleConversationIds = [];
+    const MAX_EXCLUDE_TAGS_LENGTH = 1000;
+
     /**
      * Boot the application events.
      */
@@ -18,11 +24,8 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
     {
         $this->registerTranslations();
         $this->registerViews();
+        $this->loadMigrationsFrom(__DIR__.'/../Database/Migrations');
 
-        // Migrations.
-        $this->loadMigrationsFrom(__DIR__ . '/../Database/Migrations');
-
-        // Make the module audit category available in FreeScout's Manage > Logs screen.
         \Eventy::addFilter('activity_log.available_logs', function ($logs) {
             if (!is_array($logs)) {
                 $logs = [];
@@ -31,77 +34,47 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
             return array_values(array_unique($logs));
         }, 20, 1);
 
-        // Page-specific JS (CSP-safe external script).
+        // FreeScout 1.8.233 route: GET /mailbox/settings/{id}, name mailboxes.update.
         \Eventy::addFilter('javascripts', function ($javascripts) {
-            try {
-                // Mailbox settings screen (GET edit + POST update). FreeScout route names may vary by version,
-                // so we use path matching for maximum compatibility.
-                if (\Request::is('mailboxes/*')) {
-                    $javascripts[] = \Module::getPublicPath(MAILBOXAUTODISTRIBUTOR_MODULE) . '/js/mad.js';
-                }
-            } catch (\Throwable $e) {
-                // Ignore.
+            if (\Route::currentRouteName() === 'mailboxes.update') {
+                $javascripts[] = \Module::getPublicPath(MAILBOXAUTODISTRIBUTOR_MODULE).'/js/mad.js';
             }
-            return $javascripts;
+            return array_values(array_unique($javascripts));
         }, 20, 1);
 
-        // Mailbox settings UI.
         \Eventy::addAction('mailbox.update.after_signature', [$this, 'mailboxSettingsSection'], 20, 1);
-
-        // Validation and persistence for mailbox settings form.
         \Eventy::addFilter('mailbox.settings_validator', [$this, 'mailboxSettingsValidator'], 20, 3);
         \Eventy::addAction('mailbox.settings_before_save', [$this, 'mailboxSettingsBeforeSave'], 20, 2);
 
-        // Auto-assign on incoming customer conversation.
-        // FreeScout triggers both a filter and an action for this hook.
-        // We hook into both for maximum compatibility across versions and to ensure
-        // assignment happens before folder counters are updated when possible.
-        \Eventy::addFilter('conversation.created_by_customer', function ($conversation, $thread = null, $customer = null) {
-            $this->onConversationCreatedByCustomer($conversation, $thread, $customer);
-            return $conversation;
-        }, 20, 3);
-
+        // FreeScout 1.8.233 fires this action after the new conversation is saved and after
+        // CustomerCreatedConversation has been dispatched. Do not also hook the pre-save filter:
+        // mutating assignment state there changes core notification recipients during creation.
         \Eventy::addAction('conversation.created_by_customer', [$this, 'onConversationCreatedByCustomer'], 20, 3);
 
-        // Optional auto-assign when a moved conversation lands unassigned in the destination mailbox.
         \Eventy::addAction('conversation.moved', [$this, 'onConversationMoved'], 20, 3);
 
-        // Scheduler integration for deferred processing.
-        // FreeScout expects a system cron running `php artisan schedule:run`.
-        \Eventy::addFilter('schedule', function ($schedule) {
-            try {
-                $minutes = (int)config(MAILBOXAUTODISTRIBUTOR_MODULE.'.pending_process.every_minutes', 1);
-                $minutes = max(1, min(60, $minutes));
-                $limit = (int)config(MAILBOXAUTODISTRIBUTOR_MODULE.'.pending_process.limit', 50);
-                $limit = max(1, min(500, $limit));
+        // Exact FreeScout 1.8.233 Subscription::processEvents() calls this action only after
+        // notification recipients/broadcasts have been built. Release this process's waiting
+        // outbox rows here; actual assignment still happens later in the scheduler.
+        \Eventy::addAction('subscription.process_events', [$this, 'releaseQueuedAfterSubscriptionProcessing'], 100, 1);
 
-                $event = $schedule->command('mailboxautodistributor:process --limit='.$limit);
-                if ($minutes === 1) {
-                    $event->everyMinute();
-                } else {
-                    $event->cron('*/'.$minutes.' * * * *');
-                }
-            } catch (\Throwable $e) {
-                // Ignore.
-            }
-            return $schedule;
-        });
+        \Eventy::addFilter('schedule', [$this, 'registerSchedule'], 20, 1);
     }
 
     public function register()
     {
-        $this->mergeConfigFrom(__DIR__ . '/../Config/config.php', MAILBOXAUTODISTRIBUTOR_MODULE);
+        $this->mergeConfigFrom(__DIR__.'/../Config/config.php', MAILBOXAUTODISTRIBUTOR_MODULE);
 
-        // Bind services.
         $this->app->singleton(Settings::class, function () {
             return new Settings();
         });
         $this->app->singleton(\Modules\MailboxAutoDistributor\Services\Assigner::class, function () {
             return new \Modules\MailboxAutoDistributor\Services\Assigner();
         });
-
         $this->app->singleton(\Modules\MailboxAutoDistributor\Services\PendingProcessor::class, function ($app) {
-            return new \Modules\MailboxAutoDistributor\Services\PendingProcessor($app->make(\Modules\MailboxAutoDistributor\Services\Assigner::class));
+            return new \Modules\MailboxAutoDistributor\Services\PendingProcessor(
+                $app->make(\Modules\MailboxAutoDistributor\Services\Assigner::class)
+            );
         });
 
         if ($this->app->runningInConsole()) {
@@ -111,21 +84,33 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
         }
     }
 
+    public function registerSchedule($schedule)
+    {
+        $minutes = (int)config(MAILBOXAUTODISTRIBUTOR_MODULE.'.pending_process.every_minutes', 1);
+        $minutes = max(1, min(60, $minutes));
+        $limit = (int)config(MAILBOXAUTODISTRIBUTOR_MODULE.'.pending_process.limit', 50);
+        $limit = max(1, min(500, $limit));
+
+        $event = $schedule->command('mailboxautodistributor:process --limit='.$limit);
+        if ($minutes === 1) {
+            $event->everyMinute();
+        } else {
+            $event->cron('*/'.$minutes.' * * * *');
+        }
+
+        return $schedule;
+    }
+
     public function mailboxSettingsSection($mailbox)
     {
-        if (!\Auth::check()) {
-            return;
-        }
-        // Only allow users who can update mailbox settings.
-        if (!\Auth::user()->can('updateSettings', $mailbox)) {
+        if (!\Auth::check() || !\Auth::user()->can('updateSettings', $mailbox)) {
             return;
         }
 
-        /** @var Settings $settings */
         $settings = app(Settings::class);
         $meta = $settings->forMailbox($mailbox);
 
-        echo view(MAILBOXAUTODISTRIBUTOR_MODULE . '::partials/mailbox_settings', [
+        echo view(MAILBOXAUTODISTRIBUTOR_MODULE.'::partials.mailbox_settings', [
             'mailbox' => $mailbox,
             'mad' => is_array($meta) ? $meta : [],
         ])->render();
@@ -133,26 +118,49 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
 
     public function mailboxSettingsValidator($validator, $mailbox, $request)
     {
-        // Only validate if the user can update settings (same as core gate).
         if (!\Auth::check() || !\Auth::user()->can('updateSettings', $mailbox)) {
             return $validator;
         }
 
-        $enabled = (bool)$request->input('mad_enabled');
+        $validator->after(function ($validator) use ($mailbox, $request) {
+            $enabled = (bool)$request->input('mad_enabled');
+            $mode = (string)$request->input('mad_mode', 'round_robin');
 
-        if ($enabled) {
-            $validator->after(function ($validator) use ($request) {
-                $users = $request->input('mad_users', []);
-                if (!is_array($users)) {
-                    $validator->errors()->add('mad_users', __('Please choose a valid agent selection.'));
-                }
+            if ($enabled && !in_array($mode, ['round_robin', 'least_open'], true)) {
+                $validator->errors()->add('mad_mode', __('Please choose a valid distribution mode.'));
+            }
 
-                $mode = $request->input('mad_mode');
-                if (!in_array($mode, ['round_robin', 'least_open'], true)) {
-                    $validator->errors()->add('mad_mode', __('Please choose a valid distribution mode.'));
+            $usersValid = true;
+            $users = $this->normalizePostedIds($request->input('mad_users', []), $usersValid);
+            if (!$usersValid) {
+                $validator->errors()->add('mad_users', __('Please choose a valid agent selection.'));
+            } elseif (count($users) > self::MAX_POOL_SIZE) {
+                $validator->errors()->add('mad_users', __('Too many assignees were selected.'));
+            }
+
+            $allowedIds = $this->mailboxUserIds($mailbox);
+            if ($users && array_diff($users, $allowedIds)) {
+                $validator->errors()->add('mad_users', __('One or more selected assignees are not available for this mailbox.'));
+            }
+
+            $fallbackRaw = $request->input('mad_fallback_user_id', 0);
+            if (!$this->isIntegerInput($fallbackRaw)) {
+                $validator->errors()->add('mad_fallback_user_id', __('Please choose a valid fallback assignee.'));
+            } else {
+                $fallbackId = (int)$fallbackRaw;
+                if ($fallbackId > 0 && !in_array($fallbackId, $allowedIds, true)) {
+                    $validator->errors()->add('mad_fallback_user_id', __('The fallback assignee is not available for this mailbox.'));
                 }
-            });
-        }
+            }
+
+            $this->validateIntegerRange($validator, $request->input('mad_defer_minutes', 5), 1, 60, 'mad_defer_minutes', __('Defer minutes must be between 1 and 60.'));
+            $this->validateIntegerRange($validator, $request->input('mad_sticky_days', 60), 1, 365, 'mad_sticky_days', __('Sticky lookback must be between 1 and 365 days.'));
+
+            $excludeTags = $request->input('mad_exclude_tags', '');
+            if (!is_string($excludeTags) || mb_strlen($excludeTags) > self::MAX_EXCLUDE_TAGS_LENGTH) {
+                $validator->errors()->add('mad_exclude_tags', __('Exclusion tags are too long.'));
+            }
+        });
 
         return $validator;
     }
@@ -164,39 +172,35 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
         }
 
         $enabled = (bool)$request->input('mad_enabled');
-        $mode = $request->input('mad_mode', 'round_robin');
-        $users = $request->input('mad_users', []);
+        $mode = (string)$request->input('mad_mode', 'round_robin');
+
+        $idsValid = true;
+        $users = $this->normalizePostedIds($request->input('mad_users', []), $idsValid);
+        $allowedIds = $this->mailboxUserIds($mailbox);
+        $users = array_values(array_intersect($users, $allowedIds));
+        $users = array_slice($users, 0, self::MAX_POOL_SIZE);
 
         $deferEnabled = (bool)$request->input('mad_defer_enabled');
-        $deferMinutes = (int)$request->input('mad_defer_minutes', 5);
-        $deferMinutes = max(1, min(60, $deferMinutes));
-        $webFallback = (bool)$request->input('mad_web_fallback');
+        $deferMinutes = max(1, min(60, (int)$request->input('mad_defer_minutes', 5)));
+        // In-request fallback processing is intentionally disabled on 1.8.233 compatibility builds.
+        $webFallback = false;
 
         $stickyEnabled = (bool)$request->input('mad_sticky_enabled');
-        $stickyDays = (int)$request->input('mad_sticky_days', 60);
-        $stickyDays = max(1, min(365, $stickyDays));
+        $stickyDays = max(1, min(365, (int)$request->input('mad_sticky_days', 60)));
 
-        $excludeTags = (string)$request->input('mad_exclude_tags', '');
-
-        $overrideDefaultAssignee = (bool)$request->input('mad_override_default_assignee');
-
-        $assignMovedUnassigned = (bool)$request->input('mad_assign_moved_unassigned');
-
-        $fallbackUserId = (int)$request->input('mad_fallback_user_id', 0);
-
-        $auditEnabled = (bool)$request->input('mad_audit_enabled');
-
-        if (!is_array($users)) {
-            $users = [];
+        $excludeTags = trim((string)$request->input('mad_exclude_tags', ''));
+        if (mb_strlen($excludeTags) > self::MAX_EXCLUDE_TAGS_LENGTH) {
+            $excludeTags = mb_substr($excludeTags, 0, self::MAX_EXCLUDE_TAGS_LENGTH);
         }
 
-        // Normalize IDs.
-        $users = array_values(array_unique(array_map('intval', $users)));
-        $users = array_values(array_filter($users, function ($id) {
-            return $id > 0;
-        }));
+        $fallbackUserId = max(0, (int)$request->input('mad_fallback_user_id', 0));
+        if ($fallbackUserId > 0 && !in_array($fallbackUserId, $allowedIds, true)) {
+            $fallbackUserId = 0;
+        }
 
-        $meta = $mailbox->meta[MAILBOXAUTODISTRIBUTOR_MODULE] ?? [];
+        $meta = isset($mailbox->meta[MAILBOXAUTODISTRIBUTOR_MODULE])
+            ? $mailbox->meta[MAILBOXAUTODISTRIBUTOR_MODULE]
+            : [];
         if (!is_array($meta)) {
             $meta = [];
         }
@@ -204,29 +208,20 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
         $meta['enabled'] = $enabled ? 1 : 0;
         $meta['mode'] = in_array($mode, ['round_robin', 'least_open'], true) ? $mode : 'round_robin';
         $meta['users'] = $users;
-
         $meta['defer_enabled'] = $deferEnabled ? 1 : 0;
         $meta['defer_minutes'] = $deferMinutes;
         $meta['web_fallback'] = $webFallback ? 1 : 0;
-
         $meta['sticky_enabled'] = $stickyEnabled ? 1 : 0;
         $meta['sticky_days'] = $stickyDays;
+        $meta['exclude_tags'] = $excludeTags;
+        $meta['fallback_user_id'] = $fallbackUserId;
+        $meta['override_default_assignee'] = (bool)$request->input('mad_override_default_assignee') ? 1 : 0;
+        $meta['assign_moved_unassigned'] = (bool)$request->input('mad_assign_moved_unassigned') ? 1 : 0;
+        $meta['audit_enabled'] = (bool)$request->input('mad_audit_enabled') ? 1 : 0;
 
-        $meta['exclude_tags'] = trim($excludeTags);
-
-        $meta['fallback_user_id'] = $fallbackUserId > 0 ? $fallbackUserId : 0;
-
-        $meta['override_default_assignee'] = $overrideDefaultAssignee ? 1 : 0;
-
-        $meta['assign_moved_unassigned'] = $assignMovedUnassigned ? 1 : 0;
-
-        $meta['audit_enabled'] = $auditEnabled ? 1 : 0;
-
-        // If the pool is intentionally cleared, or the saved pointer is no longer in the pool, reset it.
-        if (empty($users)) {
-            $meta['last_assigned_user_id'] = 0;
-        } elseif (!empty($meta['last_assigned_user_id'])
-            && !in_array((int)$meta['last_assigned_user_id'], $users, true)
+        if (empty($users)
+            || (!empty($meta['last_assigned_user_id'])
+                && !in_array((int)$meta['last_assigned_user_id'], $users, true))
         ) {
             $meta['last_assigned_user_id'] = 0;
         }
@@ -234,104 +229,40 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
         $mailbox->setMetaParam(MAILBOXAUTODISTRIBUTOR_MODULE, $meta);
     }
 
-    /**
-     * Triggers mailbox-scoped deferred-assignment processing when enabled and attempts automatic assignment for the conversation.
-     *
-     * If the mailbox's auto-distributor settings have defer and web fallback enabled, this will initiate a mailbox-scoped web-fallback run
-     * (rate-limited to once per 60 seconds) that processes up to 20 pending assignments, then invokes the assigner to assign the provided conversation
-     * if auto-assignment is enabled for that mailbox.
-     *
-     * @param mixed $conversation The conversation model created by a customer.
-     * @param mixed|null $thread Optional thread model associated with the conversation.
-     * @param mixed|null $customer Optional customer model who created the conversation.
-     */
     public function onConversationCreatedByCustomer($conversation, $thread = null, $customer = null)
     {
-        static $handledConversationIds = [];
-
-        $conversationKey = null;
-        if (is_object($conversation) && isset($conversation->id) && (int)$conversation->id > 0) {
-            $conversationKey = 'id:' . (int)$conversation->id;
-        } elseif (is_array($conversation) && !empty($conversation['id'])) {
-            $conversationKey = 'id:' . (int)$conversation['id'];
-        } elseif (is_object($conversation)) {
-            $conversationKey = 'obj:' . spl_object_hash($conversation);
+        if (!$conversation instanceof \App\Conversation || empty($conversation->id)) {
+            return;
         }
 
-        if ($conversationKey !== null) {
-            if (isset($handledConversationIds[$conversationKey])) {
-                return;
-            }
-            $handledConversationIds[$conversationKey] = true;
-        }
-
-        // Optional "web fallback" processing for deferred assignments (for installs without cron).
+        // Compatibility boundary for FreeScout 1.8.233: never mutate Conversation assignment
+        // inside the customer-created lifecycle. FreeScout registers notification events before
+        // this action and processes them later. Queue a module-owned pending row only; the
+        // scheduler applies the assignment in a separate execution context.
         try {
-            $mailbox = \App\Mailbox::find((int)$conversation->mailbox_id);
-            if ($mailbox) {
-                $meta = $mailbox->meta[MAILBOXAUTODISTRIBUTOR_MODULE] ?? [];
-                if (is_array($meta) && !empty($meta['defer_enabled']) && !empty($meta['web_fallback'])) {
-                    $mailboxId = (int)$mailbox->id;
-                    $key = 'mad_web_fallback_process_'.$mailboxId;
-                    if (\Cache::add($key, 1, 60)) {
-                        /** @var \Modules\MailboxAutoDistributor\Services\PendingProcessor $processor */
-                        $processor = app(\Modules\MailboxAutoDistributor\Services\PendingProcessor::class);
-                        $processor->processDue(20);
-                    }
-                }
+            $assigner = app(\Modules\MailboxAutoDistributor\Services\Assigner::class);
+            if ($assigner->queueIfEnabled($conversation, ['source' => 'customer_created_post_save'])) {
+                $this->queuedLifecycleConversationIds[(int)$conversation->id] = true;
             }
         } catch (\Throwable $e) {
-            // Ignore.
+            $this->logUnexpected('customer-created enqueue', $e);
         }
-
-        /** @var \Modules\MailboxAutoDistributor\Services\Assigner $assigner */
-        $assigner = app(\Modules\MailboxAutoDistributor\Services\Assigner::class);
-        $assigner->assignIfEnabled($conversation);
     }
 
-
-    /**
-     * Optionally distributes conversations that become unassigned after being moved into this mailbox.
-     *
-     * This only runs when the destination mailbox setting is enabled. It keeps manual assignments intact
-     * and uses the existing assignment pipeline, including Workflows-first defer mode, sticky assignment,
-     * exclusions, fallback assignee, and audit logging.
-     *
-     * @param mixed $conversation Conversation moved into a destination mailbox.
-     * @param mixed|null $user User who moved the conversation.
-     * @param mixed|null $prevMailbox Previous mailbox model.
-     */
     public function onConversationMoved($conversation, $user = null, $prevMailbox = null)
     {
-        static $handledConversationIds = [];
-
-        if (!is_object($conversation) || empty($conversation->id)) {
+        if (!$conversation instanceof \App\Conversation || empty($conversation->id)) {
             return;
         }
-
-        $conversationId = (int)$conversation->id;
-        if ($conversationId <= 0 || isset($handledConversationIds[$conversationId])) {
-            return;
-        }
-        $handledConversationIds[$conversationId] = true;
 
         try {
-            /** @var \App\Conversation|null $conversationFresh */
-            $conversationFresh = \App\Conversation::find($conversationId);
-            if (!$conversationFresh) {
+            $conversationFresh = \App\Conversation::find((int)$conversation->id);
+            if (!$conversationFresh || !empty($conversationFresh->user_id)) {
                 return;
             }
-
-            // Only react when the moved ticket is still unassigned in the destination mailbox.
-            if (!empty($conversationFresh->user_id)) {
-                return;
-            }
-
-            // Keep this focused on normal open mailbox queues.
             if ((int)$conversationFresh->state !== \App\Conversation::STATE_PUBLISHED) {
                 return;
             }
-
             if (!in_array((int)$conversationFresh->status, [
                 \App\Conversation::STATUS_ACTIVE,
                 \App\Conversation::STATUS_PENDING,
@@ -339,47 +270,130 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
                 return;
             }
 
-            /** @var \App\Mailbox|null $mailbox */
             $mailbox = \App\Mailbox::find((int)$conversationFresh->mailbox_id);
             if (!$mailbox) {
                 return;
             }
 
-            /** @var Settings $settings */
             $settings = app(Settings::class);
             $meta = $settings->forMailbox($mailbox);
             if (empty($meta['enabled']) || empty($meta['assign_moved_unassigned'])) {
                 return;
             }
 
-            /** @var \Modules\MailboxAutoDistributor\Services\Assigner $assigner */
             $assigner = app(\Modules\MailboxAutoDistributor\Services\Assigner::class);
-            $assigner->assignIfEnabled($conversationFresh, [
+            if ($assigner->queueIfEnabled($conversationFresh, [
                 'source' => 'moved_unassigned',
                 'moved_by_user_id' => (is_object($user) && !empty($user->id)) ? (int)$user->id : null,
                 'previous_mailbox_id' => (is_object($prevMailbox) && !empty($prevMailbox->id)) ? (int)$prevMailbox->id : null,
-            ]);
+            ])) {
+                $this->queuedLifecycleConversationIds[(int)$conversationFresh->id] = true;
+            }
         } catch (\Throwable $e) {
-            \Helper::logException($e);
+            $this->logUnexpected('moved-conversation enqueue', $e);
+        }
+    }
+
+    /**
+     * Release only rows enqueued by this PHP process after FreeScout has finished building
+     * subscription notifications. This method never mutates Conversation state.
+     */
+    public function releaseQueuedAfterSubscriptionProcessing($notify = null)
+    {
+        if (!$this->queuedLifecycleConversationIds) {
+            return;
+        }
+
+        $ids = array_values(array_unique(array_map('intval', array_keys($this->queuedLifecycleConversationIds))));
+        $this->queuedLifecycleConversationIds = [];
+        $ids = array_values(array_filter($ids, function ($id) {
+            return $id > 0;
+        }));
+        if (!$ids) {
+            return;
+        }
+
+        try {
+            \Modules\MailboxAutoDistributor\Models\PendingAssignment::whereIn('conversation_id', $ids)
+                ->where('status', 'waiting')
+                ->update([
+                    'status' => 'pending',
+                    'reason' => null,
+                ]);
+        } catch (\Throwable $e) {
+            // Rows remain waiting and the scheduler's stale-wait recovery can release them later.
+            $this->logUnexpected('post-notification pending release', $e);
+        }
+    }
+
+    protected function normalizePostedIds($values, &$valid)
+    {
+        $valid = true;
+        if (!is_array($values)) {
+            $valid = false;
+            return [];
+        }
+
+        $ids = [];
+        foreach ($values as $value) {
+            if ($value === '' || $value === null) {
+                continue;
+            }
+            if (!$this->isIntegerInput($value) || (int)$value <= 0) {
+                $valid = false;
+                continue;
+            }
+            $ids[] = (int)$value;
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    protected function mailboxUserIds($mailbox)
+    {
+        return array_values(array_unique(array_map('intval', $mailbox->users()->pluck('users.id')->toArray())));
+    }
+
+    protected function isIntegerInput($value)
+    {
+        if (is_int($value)) {
+            return true;
+        }
+        return is_string($value) && preg_match('/^-?\d+$/', $value) === 1;
+    }
+
+    protected function validateIntegerRange($validator, $value, $min, $max, $field, $message)
+    {
+        if (!$this->isIntegerInput($value) || (int)$value < $min || (int)$value > $max) {
+            $validator->errors()->add($field, $message);
+        }
+    }
+
+    protected function logUnexpected($operation, \Throwable $e)
+    {
+        try {
+            \Log::error(
+                '[MailboxAutoDistributor] '.$operation.' failed: '.get_class($e).' code='.(string)$e->getCode()
+            );
+        } catch (\Throwable $ignored) {
+            // Logging must not break mailbox processing.
         }
     }
 
     protected function registerTranslations()
     {
-        $langPath = resource_path('lang/modules/' . MAILBOXAUTODISTRIBUTOR_MODULE);
-
+        $langPath = resource_path('lang/modules/'.MAILBOXAUTODISTRIBUTOR_MODULE);
         if (is_dir($langPath)) {
             $this->loadTranslationsFrom($langPath, MAILBOXAUTODISTRIBUTOR_MODULE);
         } else {
-            $this->loadTranslationsFrom(__DIR__ . '/../Resources/lang', MAILBOXAUTODISTRIBUTOR_MODULE);
+            $this->loadTranslationsFrom(__DIR__.'/../Resources/lang', MAILBOXAUTODISTRIBUTOR_MODULE);
         }
     }
 
     protected function registerViews()
     {
-        $viewPath = resource_path('views/modules/' . MAILBOXAUTODISTRIBUTOR_MODULE);
-        $sourcePath = __DIR__ . '/../Resources/views';
-
+        $viewPath = resource_path('views/modules/'.MAILBOXAUTODISTRIBUTOR_MODULE);
+        $sourcePath = __DIR__.'/../Resources/views';
         $this->loadViewsFrom([$viewPath, $sourcePath], MAILBOXAUTODISTRIBUTOR_MODULE);
     }
 }

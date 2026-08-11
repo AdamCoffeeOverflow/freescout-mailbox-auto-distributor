@@ -1,15 +1,23 @@
-(function () {
-  function toggle() {
-    var enabled = !!jQuery("input[name='mad_enabled']:checked").length;
-    jQuery('#mad_settings_block').toggleClass('hidden', !enabled);
-    jQuery('#mad_users_block').toggleClass('hidden', !enabled);
-  }
+(function ($) {
+    'use strict';
 
-  jQuery(function () {
-    if (!jQuery("input[name='mad_enabled']").length) {
-      return;
+    var namespace = '.mailboxAutoDistributor';
+
+    function toggle() {
+        var enabled = $("input[name='mad_enabled']:checked").length > 0;
+        $('#mad_settings_block').toggleClass('hidden', !enabled);
+        $('#mad_users_block').toggleClass('hidden', !enabled);
     }
-    toggle();
-    jQuery(document).on('change', "input[name='mad_enabled']", toggle);
-  });
-})();
+
+    $(function () {
+        var $toggle = $("input[name='mad_enabled']");
+        if (!$toggle.length) {
+            return;
+        }
+
+        toggle();
+        $(document)
+            .off('change' + namespace, "input[name='mad_enabled']")
+            .on('change' + namespace, "input[name='mad_enabled']", toggle);
+    });
+})(jQuery);
