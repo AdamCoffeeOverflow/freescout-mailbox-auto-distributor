@@ -29,7 +29,6 @@
 
     $audit_enabled = (int)old('mad_audit_enabled', $mad['audit_enabled'] ?? 0);
 
-    $mailbox_users = $mailbox->users()->orderBy('first_name')->orderBy('last_name')->get();
 @endphp
 
 <div class="form-group">
@@ -60,6 +59,7 @@
         <option value="round_robin" @if($mode === 'round_robin') selected="selected" @endif>{{ __('Round-robin (rotate)') }}</option>
         <option value="least_open" @if($mode === 'least_open') selected="selected" @endif>{{ __('Least open (even by workload)') }}</option>
     </select>
+    @include('partials/field_error', ['field' => 'mad_mode'])
     <p class="block-help margin-bottom-0">{{ __('Least open counts Active + Pending conversations assigned to each selected assignee in this mailbox.') }}</p>
     </div>
 </div>
@@ -91,6 +91,7 @@
                 @endforeach
             </div>
         </fieldset>
+        @include('partials/field_error', ['field' => 'mad_users'])
         </div>
     </div>
 </div>
@@ -155,6 +156,7 @@
     <label class="col-sm-2 control-label">{{ __('Defer minutes') }}</label>
     <div class="col-sm-6">
         <input type="number" min="1" max="60" class="form-control input-sized" name="mad_defer_minutes" value="{{ $defer_minutes }}">
+        @include('partials/field_error', ['field' => 'mad_defer_minutes'])
         <p class="block-help margin-bottom-0">{{ __('Recommended: 5 minutes when Workflows-first is enabled. The FreeScout scheduler/cron is required for all auto-distribution in this compatibility release.') }}</p>
     </div>
 </div>
@@ -186,6 +188,7 @@
     <label class="col-sm-2 control-label">{{ __('Lookback (days)') }}</label>
     <div class="col-sm-6">
         <input type="number" min="1" max="365" class="form-control input-sized" name="mad_sticky_days" value="{{ $sticky_days }}">
+        @include('partials/field_error', ['field' => 'mad_sticky_days'])
     </div>
 </div>
 
@@ -195,6 +198,7 @@
     <label class="col-sm-2 control-label">{{ __('Exclusions') }}</label>
     <div class="col-sm-6">
         <input type="text" class="form-control input-sized" name="mad_exclude_tags" value="{{ $exclude_tags }}" placeholder="vip, billing, do-not-auto-assign">
+        @include('partials/field_error', ['field' => 'mad_exclude_tags'])
         <p class="block-help margin-bottom-0">{{ __('Skip auto-assignment if the conversation has any of these tags (comma-separated). Useful when Workflows tags special cases (VIP, billing, etc.).') }}</p>
     </div>
 </div>
@@ -214,6 +218,7 @@
             <option value="{{ $uid }}" @if($fallback_user_id === $uid) selected="selected" @endif>{{ $u->getFullName() }}@if($is_robot) {{ __('(Team)') }}@endif</option>
         @endforeach
     </select>
+    @include('partials/field_error', ['field' => 'mad_fallback_user_id'])
     <p class="block-help margin-bottom-0">{{ __('If no eligible assignee is available, optionally assign to a fallback user or Team. Otherwise the conversation remains unassigned.') }}</p>
     </div>
 </div>

@@ -109,10 +109,15 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
 
         $settings = app(Settings::class);
         $meta = $settings->forMailbox($mailbox);
+        $mailboxUserIds = $this->mailboxUserIds($mailbox);
+        $mailboxUsers = $mailboxUserIds
+            ? \App\User::whereIn('id', $mailboxUserIds)->orderBy('first_name')->orderBy('last_name')->get()
+            : collect();
 
         echo view(MAILBOXAUTODISTRIBUTOR_MODULE.'::partials.mailbox_settings', [
             'mailbox' => $mailbox,
             'mad' => is_array($meta) ? $meta : [],
+            'mailbox_users' => $mailboxUsers,
         ])->render();
     }
 
@@ -124,9 +129,14 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
 
         $validator->after(function ($validator) use ($mailbox, $request) {
             $enabled = (bool)$request->input('mad_enabled');
-            $mode = (string)$request->input('mad_mode', 'round_robin');
 
-            if ($enabled && !in_array($mode, ['round_robin', 'least_open'], true)) {
+            // Hidden/inactive module fields must never veto a core mailbox save.
+            if (!$enabled) {
+                return;
+            }
+
+            $mode = (string)$request->input('mad_mode', 'round_robin');
+            if (!in_array($mode, ['round_robin', 'least_open'], true)) {
                 $validator->errors()->add('mad_mode', __('Please choose a valid distribution mode.'));
             }
 
@@ -172,6 +182,22 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
         }
 
         $enabled = (bool)$request->input('mad_enabled');
+
+        $meta = isset($mailbox->meta[MAILBOXAUTODISTRIBUTOR_MODULE])
+            ? $mailbox->meta[MAILBOXAUTODISTRIBUTOR_MODULE]
+            : [];
+        if (!is_array($meta)) {
+            $meta = [];
+        }
+
+        // Keep core mailbox edits independent from inactive module configuration.
+        // Disabling Auto-Distributor also remains safe if stored assignees changed.
+        if (!$enabled) {
+            $meta['enabled'] = 0;
+            $mailbox->setMetaParam(MAILBOXAUTODISTRIBUTOR_MODULE, $meta);
+            return;
+        }
+
         $mode = (string)$request->input('mad_mode', 'round_robin');
 
         $idsValid = true;
@@ -198,14 +224,7 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
             $fallbackUserId = 0;
         }
 
-        $meta = isset($mailbox->meta[MAILBOXAUTODISTRIBUTOR_MODULE])
-            ? $mailbox->meta[MAILBOXAUTODISTRIBUTOR_MODULE]
-            : [];
-        if (!is_array($meta)) {
-            $meta = [];
-        }
-
-        $meta['enabled'] = $enabled ? 1 : 0;
+        $meta['enabled'] = 1;
         $meta['mode'] = in_array($mode, ['round_robin', 'least_open'], true) ? $mode : 'round_robin';
         $meta['users'] = $users;
         $meta['defer_enabled'] = $deferEnabled ? 1 : 0;
@@ -351,7 +370,12 @@ class MailboxAutoDistributorServiceProvider extends ServiceProvider
 
     protected function mailboxUserIds($mailbox)
     {
-        return array_values(array_unique(array_map('intval', $mailbox->users()->pluck('users.id')->toArray())));
+        $ids = \DB::table('mailbox_user')
+            ->where('mailbox_id', (int)$mailbox->id)
+            ->pluck('user_id')
+            ->toArray();
+
+        return array_values(array_unique(array_map('intval', $ids)));
     }
 
     protected function isIntegerInput($value)

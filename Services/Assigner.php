@@ -279,7 +279,10 @@ class Assigner
             return [];
         }
 
-        $mailboxUserIds = $mailbox->users()->pluck('users.id')->toArray();
+        $mailboxUserIds = DB::table('mailbox_user')
+            ->where('mailbox_id', (int)$mailbox->id)
+            ->pluck('user_id')
+            ->toArray();
         $mailboxUserIds = array_values(array_unique(array_map('intval', $mailboxUserIds)));
         $selectedIds = array_values(array_intersect($selectedIds, $mailboxUserIds));
 
@@ -684,4 +687,3 @@ class Assigner
         }
     }
 }
-
