@@ -28,7 +28,9 @@ Automatically assigns new incoming customer conversations, and optionally moved 
 
 ## Configuration (per mailbox)
 
-Go to **Mailboxes → (your mailbox) → Edit Mailbox** and scroll to **Auto-Distributor**.
+Go to **Mailboxes → (your mailbox) → Mailbox Auto-Distributor** in the mailbox settings menu.
+
+The module uses its own settings page rather than embedding its fields in Edit Mailbox. Existing mailbox configuration is retained; no settings migration is required.
 
 - Enable Auto-Distributor
 - Choose a distribution mode
