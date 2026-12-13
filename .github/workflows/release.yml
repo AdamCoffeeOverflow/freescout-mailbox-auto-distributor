@@ -1,0 +1,38 @@
+name: Publish module release
+on:
+  push:
+    branches: [main]
+    paths: [version.txt]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: module-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate version and syntax
+        run: |
+          set -euo pipefail
+          version="$(tr -d '\r\n' < version.txt)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(jq -r .version module.json)" = "$version"
+          find . -type f -name '*.php' ! -name '*.blade.php' -print0 | xargs -0 -n1 php -l
+          node --check Public/js/mad.js
+      - name: Package and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '\r\n' < version.txt)"
+          if gh release view "$version" >/dev/null 2>&1; then
+            echo "Release $version already exists; refusing to overwrite."
+            exit 0
+          fi
+          git archive --format=zip --prefix=MailboxAutoDistributor/ --output=MailboxAutoDistributor.zip HEAD -- Config Console Database Http LICENSE Models NOTICE.txt Providers Public README.md Resources SECURITY.md Services module.json version.txt
+          unzip -t MailboxAutoDistributor.zip
+          gh release create "$version" MailboxAutoDistributor.zip --target "$GITHUB_SHA" --title "Mailbox Auto-Distributor $version" --generate-notes
