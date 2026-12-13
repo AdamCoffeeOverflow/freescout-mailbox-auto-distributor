@@ -37,7 +37,7 @@ class MailboxSettingsController extends Controller
             $mailbox = Mailbox::where('id', $id)->lockForUpdate()->firstOrFail();
             abort_unless(auth()->user()->can('updateSettings', $mailbox), 403);
 
-            $validator = $this->mailboxSettingsValidator(Validator::make($request->all(), []), $mailbox, $request);
+            $validator = $this->mailboxSettingsValidator(Validator::make($request->all(), ['mad_enabled' => 'required|in:0,1']), $mailbox, $request);
             if ($validator->fails()) {
                 return redirect()->route('mailboxautodistributor.mailboxes.settings', ['id' => $id])
                     ->withErrors($validator)->withInput();
@@ -97,7 +97,7 @@ class MailboxSettingsController extends Controller
             $this->validateIntegerRange($validator, $request->input('mad_defer_minutes', 5), 1, 60, 'mad_defer_minutes', __('Defer minutes must be between 1 and 60.'));
             $this->validateIntegerRange($validator, $request->input('mad_sticky_days', 60), 1, 365, 'mad_sticky_days', __('Sticky lookback must be between 1 and 365 days.'));
 
-            $excludeTags = $request->input('mad_exclude_tags', '');
+            $excludeTags = $request->input('mad_exclude_tags') ?? '';
             if (!is_string($excludeTags) || mb_strlen($excludeTags) > self::MAX_EXCLUDE_TAGS_LENGTH) {
                 $validator->errors()->add('mad_exclude_tags', __('Exclusion tags are too long.'));
             }
